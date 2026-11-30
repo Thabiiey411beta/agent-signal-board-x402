@@ -1,0 +1,1 @@
+{"$schema":"https://openapi.vercel.sh/vercel.json","rewrites":[{"destination":"/api/well-known","source":"/.well-known/x402"},{"destination":"/api/index","source":"/"}]}
