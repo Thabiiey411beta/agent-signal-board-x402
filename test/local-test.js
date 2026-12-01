@@ -13,6 +13,7 @@
 // process. It holds no funds and is never used for any real transaction.
 
 import http from "node:http";
+import fs from "node:fs";
 import { ethers } from "ethers";
 import {
   handleIndex,
@@ -118,8 +119,41 @@ async function main() {
     check("402 payTo gains.ai", a?.payTo?.toLowerCase() === PAY_TO.toLowerCase(), a?.payTo);
     check("402 body matches header", JSON.stringify(t402.body?.accepts?.[0]) === JSON.stringify(a));
     check("402 has bazaar extension", Boolean(req402.extensions?.bazaar?.discoverable));
+    // x402scan fix (2026-12-01): the checker reads the input schema from
+    // extensions.bazaar.info.input + extensions.bazaar.schema — a bare
+    // extensions.bazaar.inputSchema was rejected 5x as "Missing input schema".
+    check("402 bazaar.info.input has limit queryParam", req402.extensions?.bazaar?.info?.input?.queryParams?.limit?.type === "integer", JSON.stringify(req402.extensions?.bazaar?.info?.input));
+    check("402 bazaar.schema present with input required", req402.extensions?.bazaar?.schema?.required?.includes("input") === true);
+    // Audit-tool shape (extractSchemas2): input lives at
+    // schema.properties.input.properties.queryParams, output example at
+    // schema.properties.output.properties.example.
+    check("402 bazaar.schema input queryParams.limit", req402.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams?.properties?.limit?.type === "integer");
+    check("402 bazaar.schema output example present", typeof req402.extensions?.bazaar?.schema?.properties?.output?.properties?.example === "object");
+    check("402 top-level resource object (url)", typeof req402.resource?.url === "string" && req402.resource.url.includes("/api/top-calls"), req402.resource?.url);
+    check("402 Cache-Control no-store", (t402.headers.get("cache-control") || "") === "no-store", t402.headers.get("cache-control"));
   } else {
     check("402 PAYMENT-REQUIRED header present", false, "header missing");
+  }
+
+  // 2b. Prober probe: /api/score/{id} unpaid must 402, not 400 (x402scan
+  // probes the literal template path; the paywall must run before id validation).
+  const probe = await get("/api/score/%7Bid%7D");
+  check("score probe /api/score/{id} unpaid -> 402", probe.status === 402, `status ${probe.status}`);
+  check("score probe 402 bazaar.info.input has id pathParam", probe.body?.extensions?.bazaar?.info?.input?.pathParams?.id?.type === "integer", JSON.stringify(probe.body?.extensions?.bazaar?.info?.input));
+  check("score probe 402 bazaar.schema input queryParams.id", probe.body?.extensions?.bazaar?.schema?.properties?.input?.properties?.queryParams?.properties?.id?.type === "integer");
+  check("score probe 402 top-level resource object", typeof probe.body?.resource?.url === "string" && probe.body.resource.url.includes("/api/score/"));
+
+  // 2c. OpenAPI paid ops carry the discovery spec's x-payment-info shape
+  // (protocols + price object) — required by x402scan/docs/DISCOVERY.md.
+  try {
+    const spec = JSON.parse(fs.readFileSync(new URL("../public/openapi.json", import.meta.url), "utf8"));
+    for (const p of ["/api/top-calls", "/api/score/{id}"]) {
+      const xpi = spec.paths?.[p]?.get?.["x-payment-info"];
+      check(`openapi ${p} x-payment-info.protocols has x402 object`, typeof xpi?.protocols?.[0]?.x402 === "object", JSON.stringify(xpi?.protocols));
+      check(`openapi ${p} x-payment-info.price fixed $0.01`, xpi?.price?.mode === "fixed" && xpi?.price?.currency === "USD" && xpi?.price?.amount === "0.01", JSON.stringify(xpi?.price));
+    }
+  } catch (e) {
+    check("openapi.json readable for x-payment-info checks", false, String(e?.message || e));
   }
 
   // 3. Garbage signature -> rejected.
